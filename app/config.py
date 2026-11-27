@@ -9,10 +9,11 @@ class Settings(BaseSettings):
 
     openai_api_key: str = ""
     openai_base_url: str = "https://api.openai.com/v1"
-    embedding_model: str = "text-embedding-3-small"
-    embedding_dim: int = 1536
+    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    embedding_dim: int = 384
     extract_model: str = "gpt-4o-mini"
     rerank_model: str = "gpt-4o-mini"
+    posting_ttl_days: int = 60
 
     allowed_origins: str = "http://localhost:8000"
 
@@ -22,6 +23,8 @@ class Settings(BaseSettings):
     rate_limit_match: str = "6/minute"
 
     ingest_concurrency: int = 16
+    llm_rpm: int = 12
+    extract_batch: int = 10
 
     @property
     def origins(self) -> list[str]:

@@ -79,16 +79,25 @@ async def judge(query: str, row: dict) -> int:
     return j.relevance
 
 
-async def run_arm(session, query: str, arm: str) -> list[int]:
+async def run_arm(
+    session, query: str, arm: str, include_expired: bool = False
+) -> list[int]:
     pool = 50
     if arm == "lexical":
-        rows = lexical(session, query, k=pool)
+        rows = lexical(session, query, k=pool, include_expired=include_expired)
     elif arm == "dense":
-        rows = dense(session, await embed_one(query), k=pool)
+        rows = dense(
+            session, await embed_one(query), k=pool, include_expired=include_expired
+        )
     else:
         rows = rrf(
-            dense(session, await embed_one(query), k=pool),
-            lexical(session, query, k=pool),
+            dense(
+                session,
+                await embed_one(query),
+                k=pool,
+                include_expired=include_expired,
+            ),
+            lexical(session, query, k=pool, include_expired=include_expired),
             k=pool,
         )
     rows = apply_filters(rows)
@@ -99,7 +108,7 @@ async def run_arm(session, query: str, arm: str) -> list[int]:
 
 
 
-async def main(limit: int, sample: int) -> None:
+async def main(limit: int, sample: int, include_expired: bool = False) -> None:
     RESULTS.mkdir(exist_ok=True)
     queries = json.loads((HERE / "queries.json").read_text())[:limit]
     cache: dict[str, int] = json.loads(CACHE.read_text()) if CACHE.exists() else {}
@@ -111,7 +120,9 @@ async def main(limit: int, sample: int) -> None:
         for q in queries:
             runs[q["id"]] = {}
             for arm in ARMS:
-                ids = await run_arm(session, q["text"], arm)
+                ids = await run_arm(
+                    session, q["text"], arm, include_expired=include_expired
+                )
                 runs[q["id"]][arm] = ids
             print(f"ran arms for {q['id']}")
 
@@ -183,5 +194,6 @@ if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--limit", type=int, default=15)
     ap.add_argument("--sample", type=int, default=30)
+    ap.add_argument("--include-expired", action="store_true")
     a = ap.parse_args()
-    asyncio.run(main(a.limit, a.sample))
+    asyncio.run(main(a.limit, a.sample, a.include_expired))

@@ -1,72 +1,236 @@
-"""Thin wrapper over an OpenAI compatible endpoint.
+"""Thin wrapper over an OpenAI compatible endpoint and local embeddings.
 
-Everything that touches a model goes through here so the provider can be
-swapped with two env vars and so retries and concurrency live in one place.
+LLM structured calls go through OpenAI so the provider can be swapped with two
+env vars. Embeddings run locally via sentence-transformers (loaded once, reused).
 """
 
 import asyncio
-from typing import TypeVar
+import random
+import time
+from collections.abc import Awaitable, Callable
+from typing import Any, TypeVar
+from weakref import WeakKeyDictionary
 
-from openai import AsyncOpenAI
+import httpx
+from openai import APIStatusError, APITimeoutError, AsyncOpenAI
 from pydantic import BaseModel
-from tenacity import retry, stop_after_attempt, wait_exponential_jitter
 
 from app.config import get_settings
 
 settings = get_settings()
 
+BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+MAX_ATTEMPTS = 5
+QUOTA_429_LIMIT = 5
+_embedder = None
+
+
+class QuotaExhausted(Exception):
+    """Raised after 5 consecutive HTTP 429 responses from the LLM endpoint."""
+
+
+def _get_embedder():
+    global _embedder
+    if _embedder is None:
+        from sentence_transformers import SentenceTransformer
+
+        _embedder = SentenceTransformer(settings.embedding_model)
+    return _embedder
+
+
 _client = AsyncOpenAI(
     api_key=settings.openai_api_key,
     base_url=settings.openai_base_url,
-    timeout=60.0,
-    max_retries=0,  # tenacity owns retries so the policy is visible
+    timeout=30.0,
+    max_retries=0,  # explicit retry policy below
 )
 
 T = TypeVar("T", bound=BaseModel)
 
 
-@retry(stop=stop_after_attempt(4), wait=wait_exponential_jitter(initial=1, max=20))
+class RateLimiter:
+    """Per-model spacing rate limiter using a monotonic clock."""
+
+    def __init__(
+        self,
+        rpm: float | None = None,
+        clock: Callable[[], float] = time.monotonic,
+        sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    ) -> None:
+        self.rpm = settings.llm_rpm if rpm is None else rpm
+        self._clock = clock
+        self._sleep = sleeper
+        self._next_allowed: dict[str, float] = {}
+        self._locks_by_loop: WeakKeyDictionary[
+            asyncio.AbstractEventLoop, dict[str, asyncio.Lock]
+        ] = WeakKeyDictionary()
+        self.consecutive_429: dict[str, int] = {}
+
+    def _lock_for(self, model: str) -> asyncio.Lock:
+        loop = asyncio.get_running_loop()
+        per_model = self._locks_by_loop.get(loop)
+        if per_model is None:
+            per_model = {}
+            self._locks_by_loop[loop] = per_model
+        lock = per_model.get(model)
+        if lock is None:
+            lock = asyncio.Lock()
+            per_model[model] = lock
+        return lock
+
+    async def acquire(self, model: str) -> float:
+        """Wait if needed so calls for `model` are spaced by 60 / rpm seconds."""
+        if self.rpm <= 0:
+            return 0.0
+        interval = 60.0 / self.rpm
+        async with self._lock_for(model):
+            now = self._clock()
+            next_at = self._next_allowed.get(model)
+            slept = 0.0
+            if next_at is not None and now < next_at:
+                wait = next_at - now
+                await self._sleep(wait)
+                slept = wait
+                now = self._clock()
+            self._next_allowed[model] = now + interval
+            return slept
+
+    def record_success(self, model: str) -> None:
+        self.consecutive_429[model] = 0
+
+    def record_non_429_error(self, model: str) -> None:
+        self.consecutive_429[model] = 0
+
+    def record_429(self, model: str) -> int:
+        count = self.consecutive_429.get(model, 0) + 1
+        self.consecutive_429[model] = count
+        return count
+
+
+_rate_limiter = RateLimiter()
+
+
+def _status_code(exc: BaseException) -> int | None:
+    if isinstance(exc, APIStatusError):
+        return exc.status_code
+    code = getattr(exc, "status_code", None)
+    return code if isinstance(code, int) else None
+
+
+def _is_retryable(exc: BaseException) -> bool:
+    """Retry only on HTTP 429 and 5xx; never on timeouts or 400/401/403."""
+    if isinstance(exc, (APITimeoutError, TimeoutError, httpx.TimeoutException)):
+        return False
+    code = _status_code(exc)
+    if code is None:
+        return False
+    return code == 429 or 500 <= code < 600
+
+
+def _backoff_seconds(attempt: int) -> float:
+    base = min(20.0, float(2 ** (attempt - 1)))
+    return base + random.uniform(0.0, 0.5)
+
+
+def _encode_sync(texts: list[str]) -> list[list[float]]:
+    if not texts:
+        return []
+    model = _get_embedder()
+    vecs = model.encode(texts, normalize_embeddings=True)
+    return [v.tolist() for v in vecs]
+
+
 async def embed_one(text: str) -> list[float]:
-    resp = await _client.embeddings.create(
-        model=settings.embedding_model,
-        input=text[:8000],
-    )
-    return resp.data[0].embedding
+    """Embed a search query (with the BGE retrieval prefix)."""
+    vecs = await asyncio.to_thread(_encode_sync, [BGE_QUERY_PREFIX + text[:8000]])
+    return vecs[0]
 
 
-@retry(stop=stop_after_attempt(4), wait=wait_exponential_jitter(initial=1, max=20))
 async def embed_batch(texts: list[str]) -> list[list[float]]:
-    """One API call for up to ~100 inputs. Far cheaper than looping embed_one."""
-    resp = await _client.embeddings.create(
-        model=settings.embedding_model,
-        input=[t[:8000] for t in texts],
-    )
-    # The API preserves input order but sort on index anyway rather than trust it.
-    ordered = sorted(resp.data, key=lambda d: d.index)
-    return [d.embedding for d in ordered]
+    """Embed a batch of documents (no query prefix)."""
+    if not texts:
+        return []
+    return await asyncio.to_thread(_encode_sync, [t[:8000] for t in texts])
 
 
-@retry(stop=stop_after_attempt(4), wait=wait_exponential_jitter(initial=1, max=20))
+async def structured_with_meta(
+    model: str,
+    system: str,
+    user: str,
+    schema: type[T],
+    temperature: float = 0.0,
+    *,
+    client: Any = None,
+    limiter: RateLimiter | None = None,
+    sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    on_attempt: Callable[[], None] | None = None,
+) -> tuple[T, str | None]:
+    """Force the model into a Pydantic shape and return `(parsed, api_model)`."""
+    active_client = _client if client is None else client
+    active_limiter = _rate_limiter if limiter is None else limiter
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        await active_limiter.acquire(model)
+        if on_attempt is not None:
+            on_attempt()
+        try:
+            resp = await active_client.beta.chat.completions.parse(
+                model=model,
+                temperature=temperature,
+                messages=[
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                response_format=schema,
+            )
+        except Exception as exc:  # noqa: BLE001 - explicit retry classification
+            code = _status_code(exc)
+            if code == 429:
+                if active_limiter.record_429(model) >= QUOTA_429_LIMIT:
+                    raise QuotaExhausted(
+                        f"5 consecutive 429 responses for model {model}"
+                    ) from exc
+            else:
+                active_limiter.record_non_429_error(model)
+
+            if not _is_retryable(exc) or attempt >= MAX_ATTEMPTS:
+                raise
+            await sleeper(_backoff_seconds(attempt))
+            continue
+
+        active_limiter.record_success(model)
+        parsed = resp.choices[0].message.parsed
+        if parsed is None:
+            raise ValueError("model returned no parsable content")
+        return parsed, getattr(resp, "model", None)
+
+    raise RuntimeError("unreachable")
+
+
 async def structured(
     model: str,
     system: str,
     user: str,
     schema: type[T],
     temperature: float = 0.0,
+    *,
+    client: Any = None,
+    limiter: RateLimiter | None = None,
+    sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
+    on_attempt: Callable[[], None] | None = None,
 ) -> T:
     """Force the model into a Pydantic shape. Raises if it cannot comply."""
-    resp = await _client.beta.chat.completions.parse(
+    parsed, _ = await structured_with_meta(
         model=model,
+        system=system,
+        user=user,
+        schema=schema,
         temperature=temperature,
-        messages=[
-            {"role": "system", "content": system},
-            {"role": "user", "content": user},
-        ],
-        response_format=schema,
+        client=client,
+        limiter=limiter,
+        sleeper=sleeper,
+        on_attempt=on_attempt,
     )
-    parsed = resp.choices[0].message.parsed
-    if parsed is None:
-        raise ValueError("model returned no parsable content")
     return parsed
 
 

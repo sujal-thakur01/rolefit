@@ -33,6 +33,18 @@ class JobExtraction(BaseModel):
     )
 
 
+class IndexedJobExtraction(JobExtraction):
+    """JobExtraction tagged with its 0-based index within an extraction batch."""
+
+    index: int = Field(description="0-based index of the posting in the batch.")
+
+
+class BatchJobExtraction(BaseModel):
+    """Structured batch response containing one JobExtraction per input posting."""
+
+    results: list[IndexedJobExtraction]
+
+
 class RankedJudgement(BaseModel):
     """What the reranker returns per candidate."""
 

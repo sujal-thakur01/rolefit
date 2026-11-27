@@ -11,3 +11,4 @@ slowapi==0.1.9
 python-multipart==0.0.20
 tenacity==9.0.0
 numpy==2.2.1
+sentence-transformers>=3.0.0

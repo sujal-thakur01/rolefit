@@ -39,6 +39,8 @@ DENSE_SQL = text(
     SELECT {SELECT_COLS}, 1 - (embedding <=> CAST(:qvec AS vector)) AS score
     FROM jobs
     WHERE embedding IS NOT NULL
+      AND is_job_posting
+      AND (:include_expired OR expires_at IS NULL OR expires_at > now())
     ORDER BY embedding <=> CAST(:qvec AS vector)
     LIMIT :k
     """
@@ -50,6 +52,8 @@ LEXICAL_SQL = text(
            ts_rank_cd(search_doc, websearch_to_tsquery('english', :q)) AS score
     FROM jobs
     WHERE search_doc @@ websearch_to_tsquery('english', :q)
+      AND is_job_posting
+      AND (:include_expired OR expires_at IS NULL OR expires_at > now())
     ORDER BY score DESC
     LIMIT :k
     """
@@ -60,14 +64,28 @@ def _rows(result) -> list[dict]:
     return [dict(r._mapping) for r in result]
 
 
-def dense(session: Session, qvec: list[float], k: int = 50) -> list[dict]:
-    return _rows(session.execute(DENSE_SQL, {"qvec": str(qvec), "k": k}))
+def dense(
+    session: Session, qvec: list[float], k: int = 50, include_expired: bool = False
+) -> list[dict]:
+    return _rows(
+        session.execute(
+            DENSE_SQL,
+            {"qvec": str(qvec), "k": k, "include_expired": include_expired},
+        )
+    )
 
 
-def lexical(session: Session, q: str, k: int = 50) -> list[dict]:
+def lexical(
+    session: Session, q: str, k: int = 50, include_expired: bool = False
+) -> list[dict]:
     if not q.strip():
         return []
-    return _rows(session.execute(LEXICAL_SQL, {"q": q, "k": k}))
+    return _rows(
+        session.execute(
+            LEXICAL_SQL,
+            {"q": q, "k": k, "include_expired": include_expired},
+        )
+    )
 
 
 def rrf(dense_rows: list[dict], lexical_rows: list[dict], k: int = 50) -> list[dict]:
