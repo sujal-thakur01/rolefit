@@ -17,6 +17,8 @@ services:
     env_file: .env
     environment:
       DATABASE_URL: postgresql+psycopg://rolefit:rolefit@db:5432/rolefit
+      HF_HUB_OFFLINE: "1"
+      RATE_LIMIT_SEARCH: ${RATE_LIMIT_SEARCH:-20/minute}
     ports: ["8000:8000"]
     depends_on:
       db: { condition: service_healthy }

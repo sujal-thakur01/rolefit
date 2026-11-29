@@ -1,0 +1,39 @@
+{
+  "endpoint": "/api/search",
+  "mode": "rerank",
+  "top_k": 10,
+  "queries_per_round": 15,
+  "warmup_rounds": 1,
+  "warmup_requests": 15,
+  "measured_rounds": 3,
+  "measured_requests": 45,
+  "total_requests": 60,
+  "client_ms": {
+    "p50": 178.81,
+    "p95": 210.62,
+    "p99": 219.53,
+    "min": 156.48,
+    "max": 223.99,
+    "mean": 180.41
+  },
+  "server_ms": {
+    "p50": 176.0,
+    "p95": 207.0,
+    "p99": 216.16,
+    "min": 153.0,
+    "max": 221.0,
+    "mean": 176.93
+  },
+  "hardware": {
+    "host_os": "Darwin 25.6.0 (arm64)",
+    "container_os": "Docker Desktop (aarch64)",
+    "cpu": "Apple M4 Pro",
+    "cpu_cores": 12,
+    "ran_in_docker": true,
+    "docker_container": "rolefit-api-1",
+    "docker_memory_limit": "unlimited per-container (Docker VM limit: 7.75 GiB / 8319172608 bytes)",
+    "docker_vm_memory_bytes": 8319172608,
+    "container_memory_limit_bytes": 0,
+    "container_cgroup_memory_max": "max"
+  }
+}
