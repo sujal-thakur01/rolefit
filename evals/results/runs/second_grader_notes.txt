@@ -1,0 +1,32 @@
+Graded by Claude Sonnet 4.6 Thinking, an LLM, not a human
+1,3,Exact role and tech match
+2,0,Major mismatch
+3,3,Exact role and tech match
+4,0,No information to assess (blank stack/summary)
+5,3,Exact seniority and tech match
+6,,Insufficient data (missing location etc.)
+7,3,Exact role and tech match
+8,3,Exact role and tech match
+9,2,Relevant but missing visa info
+10,1,Role matches but seniority uncertain
+11,3,Exact role and tech match
+12,2,Relevant but seniority lower
+13,3,Exact role and tech match
+14,0,Not relevant to design engineering
+15,2,Relevant but seniority lower
+16,3,Exact role and tech match
+17,3,Exact role and tech match
+18,3,Exact role and tech match
+19,1,Partial match, missing seniority
+20,3,Exact role and tech match
+21,3,Exact role and tech match
+22,0,Insufficient data
+23,3,Relevant and seniority higher
+24,1,Partial match, missing seniority
+25,3,Exact role and tech match
+26,3,Exact role and tech match
+27,3,Exact role and tech match
+28,1,Partial match, missing seniority
+29,1,Partial match, missing seniority
+30,2,Relevant but seniority lower
+31,3,Exact role and tech match

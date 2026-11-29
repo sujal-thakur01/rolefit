@@ -1,40 +1,41 @@
 {
  "queries": 15,
+ "fully_judged_queries": 15,
  "k": 10,
  "models": {
-  "judge": "gemini-3-flash-preview",
+  "judge": "gemini-3.5-flash-lite",
   "llm_rerank": "gemini-3.5-flash-lite"
  },
  "arms": {
   "tsrank": {
-   "recall@10": 0.065,
-   "ndcg@10": 0.118,
-   "mrr@10": 0.2
+   "recall@10": 0.158,
+   "ndcg@10": 0.247,
+   "mrr@10": 0.433
   },
   "bm25": {
-   "recall@10": 0.168,
-   "ndcg@10": 0.282,
-   "mrr@10": 0.35
+   "recall@10": 0.423,
+   "ndcg@10": 0.584,
+   "mrr@10": 0.747
   },
   "dense": {
-   "recall@10": 0.239,
-   "ndcg@10": 0.336,
-   "mrr@10": 0.422
+   "recall@10": 0.479,
+   "ndcg@10": 0.629,
+   "mrr@10": 0.778
   },
   "hybrid": {
-   "recall@10": 0.231,
-   "ndcg@10": 0.335,
-   "mrr@10": 0.383
+   "recall@10": 0.502,
+   "ndcg@10": 0.695,
+   "mrr@10": 0.865
   },
   "ce_rerank": {
-   "recall@10": 0.28,
-   "ndcg@10": 0.41,
-   "mrr@10": 0.467
+   "recall@10": 0.601,
+   "ndcg@10": 0.805,
+   "mrr@10": 0.933
   },
   "llm_rerank": {
-   "recall@10": 0.296,
-   "ndcg@10": 0.428,
-   "mrr@10": 0.467
+   "recall@10": 0.654,
+   "ndcg@10": 0.889,
+   "mrr@10": 1.0
   }
  }
 }

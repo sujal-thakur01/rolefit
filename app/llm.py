@@ -168,6 +168,8 @@ async def structured_with_meta(
     limiter: RateLimiter | None = None,
     sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
     on_attempt: Callable[[], None] | None = None,
+    timeout: float | None = None,
+    reasoning_effort: str | None = None,
 ) -> tuple[T, str | None]:
     """Force the model into a Pydantic shape and return `(parsed, api_model)`."""
     active_client = _client if client is None else client
@@ -178,15 +180,20 @@ async def structured_with_meta(
         if on_attempt is not None:
             on_attempt()
         try:
-            resp = await active_client.beta.chat.completions.parse(
-                model=model,
-                temperature=temperature,
-                messages=[
+            kwargs: dict[str, Any] = {
+                "model": model,
+                "temperature": temperature,
+                "messages": [
                     {"role": "system", "content": system},
                     {"role": "user", "content": user},
                 ],
-                response_format=schema,
-            )
+                "response_format": schema,
+            }
+            if timeout is not None:
+                kwargs["timeout"] = timeout
+            if reasoning_effort is not None:
+                kwargs["reasoning_effort"] = reasoning_effort
+            resp = await active_client.beta.chat.completions.parse(**kwargs)
         except Exception as exc:  # noqa: BLE001 - explicit retry classification
             code = _status_code(exc)
             if code == 429:
@@ -222,6 +229,8 @@ async def structured(
     limiter: RateLimiter | None = None,
     sleeper: Callable[[float], Awaitable[None]] = asyncio.sleep,
     on_attempt: Callable[[], None] | None = None,
+    timeout: float | None = None,
+    reasoning_effort: str | None = None,
 ) -> T:
     """Force the model into a Pydantic shape. Raises if it cannot comply."""
     parsed, _ = await structured_with_meta(
@@ -234,6 +243,8 @@ async def structured(
         limiter=limiter,
         sleeper=sleeper,
         on_attempt=on_attempt,
+        timeout=timeout,
+        reasoning_effort=reasoning_effort,
     )
     return parsed
 

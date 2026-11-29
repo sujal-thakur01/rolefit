@@ -23,9 +23,12 @@ import csv
 import json
 import random
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
+import httpx
+from openai import APITimeoutError
 from pydantic import BaseModel, Field
 from sqlalchemy import text as sql
 
@@ -51,8 +54,7 @@ class JudgeCacheMismatch(RuntimeError):
 
 class IndexedJudgement(BaseModel):
     index: int = Field(description="0-based index of the posting in the input list.")
-    relevance: int = Field(ge=0, le=3)
-    reason: str
+    grade: int = Field(ge=0, le=3)
 
 
 class ListwiseJudgement(BaseModel):
@@ -61,7 +63,7 @@ class ListwiseJudgement(BaseModel):
 
 JUDGE_SYSTEM = """You are grading whether job postings answer a search query.
 
-Return one entry in `results` for every posting in the input, with `index` matching that posting's `index`.
+Return one entry in `results` for every posting in the input, with `index` matching that posting's `index` and `grade` from 0 to 3.
 
 3 = directly what the query asked for, on role and on technology.
 2 = clearly relevant with one real mismatch, for example right role wrong seniority.
@@ -82,9 +84,9 @@ def parse_listwise_judgements(
     for item in items:
         if item.index < 0 or item.index >= expected_count or item.index in by_index:
             return None
-        if item.relevance < 0 or item.relevance > 3:
+        if item.grade < 0 or item.grade > 3:
             return None
-        by_index[item.index] = item.relevance
+        by_index[item.index] = item.grade
     if len(by_index) != expected_count:
         return None
     return [by_index[i] for i in range(expected_count)]
@@ -149,6 +151,7 @@ async def judge_query(
     structured_fn: Any = None,
     seed: int = JUDGE_SHUFFLE_SEED,
     model: str | None = None,
+    timeout: float | None = None,
 ) -> tuple[dict[int, int], str | None]:
     """Grade all pooled postings for one query in a single listwise LLM call."""
     if not postings:
@@ -184,6 +187,8 @@ async def judge_query(
         ),
         schema=ListwiseJudgement,
         limiter=limiter,
+        timeout=settings.judge_timeout if timeout is None else timeout,
+        reasoning_effort="low",
     )
     grades_list = parse_listwise_judgements(parsed.results, len(shuffled))
     if grades_list is None:
@@ -194,6 +199,144 @@ async def judge_query(
     return {
         row["id"]: grade for row, grade in zip(shuffled, grades_list, strict=True)
     }, api_model
+
+
+async def judge_pooled_queries(
+    queries: Sequence[dict[str, Any]],
+    pooled_by_q: dict[str, list[int]],
+    rowmap: dict[int, dict],
+    cache: dict[str, int],
+    cache_path: Path,
+    *,
+    configured_model: str,
+    judge_api_model: str | None = None,
+    limiter: RateLimiter | None = None,
+    structured_fn: Any = None,
+    timeout: float | None = None,
+    model: str | None = None,
+    out: Any = None,
+    err: Any = None,
+) -> str | None:
+    """Judge uncached pooled postings per query, persisting cache after each query."""
+    stdout = sys.stdout if out is None else out
+    stderr = sys.stderr if err is None else err
+    quota_exhausted = False
+
+    for q in queries:
+        qid = q["id"]
+        pooled = pooled_by_q[qid]
+        pool_size = len(pooled)
+        missing_pool = [jid for jid in pooled if f"{qid}:{jid}" not in cache]
+
+        if not missing_pool:
+            print(
+                f"{qid}: pool={pool_size} seconds=0.00 graded={pool_size} missing=0 (cached)",
+                file=stdout,
+            )
+            continue
+
+        if quota_exhausted:
+            graded = sum(1 for jid in pooled if f"{qid}:{jid}" in cache)
+            missing = pool_size - graded
+            print(
+                f"{qid}: pool={pool_size} seconds=0.00 graded={graded} missing={missing} (skipped: quota)",
+                file=stdout,
+            )
+            continue
+
+        missing_ids = [jid for jid in missing_pool if jid in rowmap]
+        if not missing_ids:
+            graded = sum(1 for jid in pooled if f"{qid}:{jid}" in cache)
+            missing = pool_size - graded
+            print(
+                f"{qid}: pool={pool_size} seconds=0.00 graded={graded} missing={missing} (missing rows)",
+                file=stdout,
+            )
+            continue
+
+        t0 = time.monotonic()
+        status = ""
+        try:
+            q_grades, api_model = await judge_query(
+                qid,
+                q["text"],
+                [rowmap[jid] for jid in missing_ids],
+                limiter=limiter,
+                structured_fn=structured_fn,
+                model=model,
+                timeout=timeout,
+            )
+            if api_model:
+                judge_api_model = api_model
+            for jid, grade in q_grades.items():
+                cache[f"{qid}:{jid}"] = grade
+        except QuotaExhausted as exc:
+            quota_exhausted = True
+            status = " (quota exhausted)"
+            print(f"judge quota exhausted on {qid}: {exc}", file=stderr)
+        except (APITimeoutError, TimeoutError, httpx.TimeoutException) as exc:
+            status = " (timeout)"
+            print(f"judge timed out for {qid}: {exc}", file=stderr)
+        except Exception as exc:  # noqa: BLE001 - keep unjudged rather than zero
+            status = " (error)"
+            print(f"judge failed for {qid}: {exc}", file=stderr)
+        finally:
+            save_judge_cache(
+                cache_path, configured_model, cache, api_model=judge_api_model
+            )
+            elapsed = time.monotonic() - t0
+            graded = sum(1 for jid in pooled if f"{qid}:{jid}" in cache)
+            missing = pool_size - graded
+            print(
+                f"{qid}: pool={pool_size} seconds={elapsed:.2f} "
+                f"graded={graded} missing={missing}{status}",
+                file=stdout,
+            )
+
+    return judge_api_model
+
+
+def fully_judged_query_ids(
+    queries: Sequence[dict[str, Any]],
+    pooled_by_q: dict[str, list[int]],
+    cache: dict[str, int],
+) -> list[str]:
+    """Return query IDs whose entire pooled candidate set has cached grades."""
+    return [
+        q["id"]
+        for q in queries
+        if all(f"{q['id']}:{jid}" in cache for jid in pooled_by_q[q["id"]])
+    ]
+
+
+def compute_arm_metrics(
+    queries: Sequence[dict[str, Any]],
+    runs: dict[str, dict[str, list[int]]],
+    pooled_by_q: dict[str, list[int]],
+    cache: dict[str, int],
+    arms: Sequence[str] = ARMS,
+) -> tuple[dict[str, dict[str, float]], list[str]]:
+    """Score each arm, averaging only over fully judged queries."""
+    judged_qids = fully_judged_query_ids(queries, pooled_by_q, cache)
+    judged_set = set(judged_qids)
+    table: dict[str, dict[str, float]] = {}
+    for arm in arms:
+        rec, nd, mrr = [], [], []
+        for q in queries:
+            qid = q["id"]
+            if qid not in judged_set:
+                continue
+            pooled = pooled_by_q[qid]
+            grades = {jid: cache[f"{qid}:{jid}"] for jid in pooled}
+            rec.append(recall_at_k(runs[qid][arm], grades))
+            nd.append(ndcg_at_k(runs[qid][arm], grades))
+            mrr.append(mrr_at_k(runs[qid][arm], grades))
+        table[arm] = {
+            "recall@10": round(sum(rec) / len(rec), 3) if rec else 0.0,
+            "ndcg@10": round(sum(nd) / len(nd), 3) if nd else 0.0,
+            "mrr@10": round(sum(mrr) / len(mrr), 3) if mrr else 0.0,
+        }
+    return table, judged_qids
 
 
 async def run_arm(
@@ -290,32 +433,16 @@ async def main(limit: int, sample: int) -> None:
         )
         rowmap: dict[int, dict] = _fetch_rows(session, all_uncached_ids)
 
-        for q in queries:
-            missing_ids = [
-                jid for jid in uncached_by_q[q["id"]] if jid in rowmap
-            ]
-            if not missing_ids:
-                continue
-            print(f"judging {len(missing_ids)} postings for {q['id']}")
-            try:
-                q_grades, api_model = await judge_query(
-                    q["id"],
-                    q["text"],
-                    [rowmap[jid] for jid in missing_ids],
-                    limiter=judge_limiter,
-                )
-                if api_model:
-                    judge_api_model = api_model
-                for jid, grade in q_grades.items():
-                    cache[f"{q['id']}:{jid}"] = grade
-                save_judge_cache(
-                    CACHE, settings.judge_model, cache, api_model=judge_api_model
-                )
-            except QuotaExhausted as exc:
-                print(f"judge quota exhausted on {q['id']}: {exc}", file=sys.stderr)
-                break
-            except Exception as exc:  # noqa: BLE001 - keep unjudged rather than zero
-                print(f"judge failed for {q['id']}: {exc}", file=sys.stderr)
+        judge_api_model = await judge_pooled_queries(
+            queries,
+            pooled_by_q,
+            rowmap,
+            cache,
+            CACHE,
+            configured_model=settings.judge_model,
+            judge_api_model=judge_api_model,
+            limiter=judge_limiter,
+        )
 
         # 2. score (missing grades remain unjudged, never defaulted to zero)
         unjudged_count = sum(
@@ -324,26 +451,9 @@ async def main(limit: int, sample: int) -> None:
             for jid in pooled_by_q[q["id"]]
             if f"{q['id']}:{jid}" not in cache
         )
+        table, judged_qids = compute_arm_metrics(queries, runs, pooled_by_q, cache)
         print(f"\nunjudged pooled pairs: {unjudged_count}")
-
-        table: dict[str, dict[str, float]] = {}
-        for arm in ARMS:
-            rec, nd, mrr = [], [], []
-            for q in queries:
-                pooled = pooled_by_q[q["id"]]
-                grades = {
-                    jid: cache[f"{q['id']}:{jid}"]
-                    for jid in pooled
-                    if f"{q['id']}:{jid}" in cache
-                }
-                rec.append(recall_at_k(runs[q["id"]][arm], grades))
-                nd.append(ndcg_at_k(runs[q["id"]][arm], grades))
-                mrr.append(mrr_at_k(runs[q["id"]][arm], grades))
-            table[arm] = {
-                "recall@10": round(sum(rec) / len(rec), 3) if rec else 0.0,
-                "ndcg@10": round(sum(nd) / len(nd), 3) if nd else 0.0,
-                "mrr@10": round(sum(mrr) / len(mrr), 3) if mrr else 0.0,
-            }
+        print(f"fully judged queries: {len(judged_qids)} out of {len(queries)}")
 
         print(f"\n{'arm':<14}{'recall@10':>12}{'nDCG@10':>12}{'MRR@10':>12}")
         for arm in ARMS:
@@ -358,6 +468,7 @@ async def main(limit: int, sample: int) -> None:
             json.dumps(
                 {
                     "queries": len(queries),
+                    "fully_judged_queries": len(judged_qids),
                     "k": K,
                     "models": {
                         "judge": judge_api_model,

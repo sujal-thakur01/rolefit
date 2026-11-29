@@ -6,6 +6,8 @@ the ranking metrics. Run: python scripts/selftest.py
 import asyncio
 from datetime import datetime, timedelta, timezone
 import inspect
+import io
+import json
 import pathlib
 import sys
 import tempfile
@@ -35,7 +37,14 @@ from app.ingest import (
     is_placeholder_api_key,
     should_skip,
 )
-from app.llm import QuotaExhausted, RateLimiter, embed_batch, embed_one, structured
+from app.llm import (
+    QuotaExhausted,
+    RateLimiter,
+    embed_batch,
+    embed_one,
+    structured,
+    structured_with_meta,
+)
 from app.rerank import cross_rerank
 from app.schemas import BatchJobExtraction, IndexedJobExtraction, JobExtraction
 from app.search import BM25Index, RRF_K, apply_filters, rrf, tokenize, tsrank
@@ -45,6 +54,8 @@ from evals.run_eval import (
     IndexedJudgement,
     JudgeCacheMismatch,
     ListwiseJudgement,
+    compute_arm_metrics,
+    judge_pooled_queries,
     judge_query,
     load_judge_cache,
     parse_listwise_judgements,
@@ -374,9 +385,11 @@ check("tsrank helper preserved", callable(tsrank))
 print("\nlistwise judge & cache")
 check("JUDGE_MODEL default is gemini-3-flash-preview", defaults.judge_model == "gemini-3-flash-preview")
 check("JUDGE_RPM default is 4", defaults.judge_rpm == 4)
+check("JUDGE_TIMEOUT default is 120s", defaults.judge_timeout == 120.0)
+check("IndexedJudgement returns only index and grade", list(IndexedJudgement.model_fields) == ["index", "grade"])
 
-def _ij(idx: int, rel: int = 2) -> IndexedJudgement:
-    return IndexedJudgement(index=idx, relevance=rel, reason=f"r{idx}")
+def _ij(idx: int, grade: int = 2) -> IndexedJudgement:
+    return IndexedJudgement(index=idx, grade=grade)
 
 parsed_ok = parse_listwise_judgements([_ij(2, 3), _ij(0, 1), _ij(1, 2)], 3)
 check("listwise parse accepts shuffled indexes and orders by index", parsed_ok == [1, 2, 3])
@@ -387,15 +400,29 @@ check("listwise parse rejects out-of-range index", parse_listwise_judgements([_i
 async def _test_listwise_judge_call():
     captured: list[dict] = []
 
-    async def _fake_judge_fn(model, system, user, schema, limiter=None):
-        captured.append({"model": model, "user": user, "schema": schema, "limiter": limiter})
+    async def _fake_judge_fn(
+        model,
+        system,
+        user,
+        schema,
+        limiter=None,
+        timeout=None,
+        reasoning_effort=None,
+    ):
+        captured.append({
+            "model": model,
+            "user": user,
+            "schema": schema,
+            "limiter": limiter,
+            "timeout": timeout,
+            "reasoning_effort": reasoning_effort,
+        })
         payload_start = user.index("[\n")
-        sent_items = __import__("json").loads(user[payload_start:])
+        sent_items = json.loads(user[payload_start:])
         results = [
             IndexedJudgement(
                 index=item["index"],
-                relevance=3 if "H1B" in (item.get("visa") or "") else 1,
-                reason="checked",
+                grade=3 if "H1B" in (item.get("visa") or "") else 1,
             )
             for item in sent_items
         ]
@@ -414,10 +441,182 @@ async def _test_listwise_judge_call():
     )
     check("listwise judge makes 1 call per query and maps grades back to db ids", len(captured) == 1 and grades_map == {101: 3, 202: 1})
     check("listwise judge captures returned api model", api_model == "gemini-3-flash-preview-001")
+    check("listwise judge passes JUDGE_TIMEOUT and reasoning_effort=low", captured[0]["timeout"] == 120.0 and captured[0]["reasoning_effort"] == "low")
     user_txt = captured[0]["user"]
     check("judge input includes visa and intern_friendly without db id", '"visa"' in user_txt and '"intern_friendly"' in user_txt and '"id"' not in user_txt)
 
+    # Verify non-judge structured_with_meta calls omit timeout and reasoning_effort, while judge calls forward them.
+    parse_kwargs: list[dict] = []
+
+    class _KwClient:
+        def __init__(self):
+            self.beta = SimpleNamespace(
+                chat=SimpleNamespace(completions=SimpleNamespace(parse=self._parse))
+            )
+
+        async def _parse(self, **kwargs):
+            parse_kwargs.append(kwargs)
+            return SimpleNamespace(
+                model="m-api",
+                choices=[SimpleNamespace(message=SimpleNamespace(parsed=ext))],
+            )
+
+    await structured_with_meta("m", "sys", "usr", JobExtraction, client=_KwClient(), limiter=RateLimiter(rpm=0))
+    check(
+        "non-judge structured_with_meta does not pass timeout or reasoning_effort",
+        "timeout" not in parse_kwargs[0] and "reasoning_effort" not in parse_kwargs[0],
+    )
+
 asyncio.run(_test_listwise_judge_call())
+
+async def _test_judge_timeout_cache_and_metrics():
+    async def _noop_sleep(_dt: float) -> None:
+        return None
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        cache_file = pathlib.Path(tmpdir) / "judgements.json"
+        req = httpx.Request("POST", "https://example.invalid/v1/chat/completions")
+
+        queries = [
+            {"id": "q01", "text": "go backend"},
+            {"id": "q02", "text": "python ml"},
+            {"id": "q03", "text": "rust systems"},
+        ]
+        pooled_by_q = {
+            "q01": [1, 2],
+            "q02": [3, 4],
+            "q03": [5, 6],
+        }
+        rowmap = {jid: row(jid) for jid in range(1, 7)}
+
+        parse_calls: list[dict] = []
+        disk_snapshots_before_call: list[dict[str, int]] = []
+
+        class _JudgeFakeClient:
+            def __init__(self):
+                self.beta = SimpleNamespace(
+                    chat=SimpleNamespace(completions=SimpleNamespace(parse=self._parse))
+                )
+
+            async def _parse(self, **kwargs):
+                parse_calls.append(kwargs)
+                if cache_file.exists():
+                    disk_snapshots_before_call.append(
+                        json.loads(cache_file.read_text(encoding="utf-8")).get("grades", {})
+                    )
+                else:
+                    disk_snapshots_before_call.append({})
+
+                call_idx = len(parse_calls)
+                if call_idx == 2:
+                    raise APITimeoutError(request=req)
+
+                user_msg = kwargs["messages"][1]["content"]
+                sent_items = json.loads(user_msg[user_msg.index("[\n"):])
+                results = [
+                    IndexedJudgement(index=item["index"], grade=3 if item["index"] == 0 else 1)
+                    for item in sent_items
+                ]
+                return SimpleNamespace(
+                    model="gemini-3-flash-preview-001",
+                    choices=[SimpleNamespace(message=SimpleNamespace(parsed=ListwiseJudgement(results=results)))],
+                )
+
+        client = _JudgeFakeClient()
+
+        async def _fn(model, system, user, schema, limiter=None, timeout=None, reasoning_effort=None):
+            return await structured_with_meta(
+                model=model,
+                system=system,
+                user=user,
+                schema=schema,
+                client=client,
+                limiter=limiter,
+                sleeper=_noop_sleep,
+                timeout=timeout,
+                reasoning_effort=reasoning_effort,
+            )
+
+        cache: dict[str, int] = {}
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        api_model = await judge_pooled_queries(
+            queries,
+            pooled_by_q,
+            rowmap,
+            cache,
+            cache_file,
+            configured_model="gemini-3-flash-preview",
+            limiter=RateLimiter(rpm=0),
+            structured_fn=_fn,
+            timeout=120.0,
+            out=out_buf,
+            err=err_buf,
+        )
+
+        check("timeout fails only that query with no retry and continues remaining queries", len(parse_calls) == 3)
+        check(
+            "judge parse receives timeout=120.0 and reasoning_effort=low",
+            all(c.get("timeout") == 120.0 and c.get("reasoning_effort") == "low" for c in parse_calls),
+        )
+        check(
+            "judgements.json written after q01 before q02 runs",
+            set(disk_snapshots_before_call[1].keys()) == {"q01:1", "q01:2"},
+        )
+        persisted, persisted_api = load_judge_cache(cache_file, "gemini-3-flash-preview")
+        check(
+            "missing grades from timed-out q02 are absent, never 0",
+            "q02:3" not in persisted and "q02:4" not in persisted and set(persisted.keys()) == {"q01:1", "q01:2", "q03:5", "q03:6"},
+        )
+        check("api_model captured across successful queries", api_model == "gemini-3-flash-preview-001" and persisted_api == "gemini-3-flash-preview-001")
+
+        out_lines = out_buf.getvalue().strip().splitlines()
+        check(
+            "per-query log prints pool size, seconds, graded, and missing counts",
+            len(out_lines) == 3
+            and "pool=2" in out_lines[0] and "seconds=" in out_lines[0] and "graded=2" in out_lines[0] and "missing=0" in out_lines[0]
+            and "pool=2" in out_lines[1] and "seconds=" in out_lines[1] and "graded=0" in out_lines[1] and "missing=2" in out_lines[1]
+            and "pool=2" in out_lines[2] and "seconds=" in out_lines[2] and "graded=2" in out_lines[2] and "missing=0" in out_lines[2],
+        )
+
+        # Rerunning skips q01 and q03 (already fully graded) and only calls judge for q02.
+        parse_calls.clear()
+        out_buf2 = io.StringIO()
+        await judge_pooled_queries(
+            queries,
+            pooled_by_q,
+            rowmap,
+            persisted,
+            cache_file,
+            configured_model="gemini-3-flash-preview",
+            judge_api_model=persisted_api,
+            limiter=RateLimiter(rpm=0),
+            structured_fn=_fn,
+            timeout=120.0,
+            out=out_buf2,
+            err=io.StringIO(),
+        )
+        check("rerun skips fully graded queries and judges only q02", len(parse_calls) == 1)
+        check("rerun skips q01 and q03 in logs too", len(out_buf2.getvalue().strip().splitlines()) == 3)
+
+        # Metrics average only over fully judged queries (exclude unjudged and partially judged).
+        partial_cache = {
+            "q01:1": 3,
+            "q01:2": 0,
+            "q02:3": 3,  # q02:4 missing -> partially judged, must be excluded
+        }
+        runs = {
+            "q01": {"arm_a": [1, 2]},
+            "q02": {"arm_a": [4, 3]},
+            "q03": {"arm_a": [5, 6]},
+        }
+        table, judged_qids = compute_arm_metrics(queries, runs, pooled_by_q, partial_cache, arms=["arm_a"])
+        check(
+            "metrics average only over fully judged queries",
+            judged_qids == ["q01"] and table["arm_a"] == {"recall@10": 1.0, "ndcg@10": 1.0, "mrr@10": 1.0},
+        )
+
+asyncio.run(_test_judge_timeout_cache_and_metrics())
 
 with tempfile.TemporaryDirectory() as tmpdir:
     cache_file = pathlib.Path(tmpdir) / "judgements.json"

@@ -27,6 +27,7 @@ class Settings(BaseSettings):
     ingest_concurrency: int = 16
     llm_rpm: int = 12
     judge_rpm: int = 4
+    judge_timeout: float = 120.0
     extract_batch: int = 10
 
     @property

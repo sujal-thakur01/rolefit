@@ -13,31 +13,32 @@ ran arms for q12
 ran arms for q13
 ran arms for q14
 ran arms for q15
-judging 27 postings for q01
-judging 20 postings for q02
-judging 26 postings for q03
-judging 21 postings for q04
-judging 24 postings for q05
-judging 26 postings for q06
-judging 25 postings for q07
-judging 21 postings for q08
-judging 27 postings for q09
-judging 16 postings for q10
-judging 24 postings for q11
-judging 25 postings for q12
-judging 23 postings for q13
-judging 22 postings for q14
-judging 23 postings for q15
+q01: pool=27 seconds=2.21 graded=27 missing=0
+q02: pool=22 seconds=4.66 graded=22 missing=0
+q03: pool=26 seconds=5.32 graded=26 missing=0
+q04: pool=21 seconds=4.82 graded=21 missing=0
+q05: pool=24 seconds=5.08 graded=24 missing=0
+q06: pool=26 seconds=5.21 graded=26 missing=0
+q07: pool=25 seconds=5.46 graded=25 missing=0
+q08: pool=22 seconds=10.51 graded=22 missing=0
+q09: pool=28 seconds=5.00 graded=28 missing=0
+q10: pool=16 seconds=9.49 graded=16 missing=0
+q11: pool=24 seconds=8.56 graded=24 missing=0
+q12: pool=25 seconds=2.93 graded=25 missing=0
+q13: pool=23 seconds=3.75 graded=23 missing=0
+q14: pool=22 seconds=6.21 graded=22 missing=0
+q15: pool=23 seconds=6.38 graded=23 missing=0
 
-unjudged pooled pairs: 191
+unjudged pooled pairs: 0
+fully judged queries: 15 out of 15
 
 arm              recall@10     nDCG@10      MRR@10
-tsrank               0.065       0.118         0.2
-bm25                 0.168       0.282        0.35
-dense                0.239       0.336       0.422
-hybrid               0.231       0.335       0.383
-ce_rerank             0.28        0.41       0.467
-llm_rerank           0.296       0.428       0.467
+tsrank               0.158       0.247       0.433
+bm25                 0.423       0.584       0.747
+dense                0.479       0.629       0.778
+hybrid               0.502       0.695       0.865
+ce_rerank            0.601       0.805       0.933
+llm_rerank           0.654       0.889         1.0
 
 wrote 30 rows to evals/results/sample_to_check.csv
 fill in your_grade by hand, then report the agreement rate
