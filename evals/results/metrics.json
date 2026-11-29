@@ -1,0 +1,40 @@
+{
+ "queries": 15,
+ "k": 10,
+ "models": {
+  "judge": "gemini-3-flash-preview",
+  "llm_rerank": "gemini-3.5-flash-lite"
+ },
+ "arms": {
+  "tsrank": {
+   "recall@10": 0.065,
+   "ndcg@10": 0.118,
+   "mrr@10": 0.2
+  },
+  "bm25": {
+   "recall@10": 0.168,
+   "ndcg@10": 0.282,
+   "mrr@10": 0.35
+  },
+  "dense": {
+   "recall@10": 0.239,
+   "ndcg@10": 0.336,
+   "mrr@10": 0.422
+  },
+  "hybrid": {
+   "recall@10": 0.231,
+   "ndcg@10": 0.335,
+   "mrr@10": 0.383
+  },
+  "ce_rerank": {
+   "recall@10": 0.28,
+   "ndcg@10": 0.41,
+   "mrr@10": 0.467
+  },
+  "llm_rerank": {
+   "recall@10": 0.296,
+   "ndcg@10": 0.428,
+   "mrr@10": 0.467
+  }
+ }
+}

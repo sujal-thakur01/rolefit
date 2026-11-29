@@ -62,7 +62,7 @@
     </div>
     <div class="row">
       <select id="mode">
-        <option value="rerank">hybrid + LLM rerank</option>
+        <option value="rerank">hybrid + cross encoder</option>
         <option value="hybrid">hybrid (RRF)</option>
         <option value="dense">dense only</option>
         <option value="lexical">lexical only</option>
@@ -97,8 +97,7 @@ const $ = s => document.querySelector(s);
 const esc = s => (s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 
 fetch("/api/stats").then(r => r.json()).then(d => {
-  $("#stats").textContent =
-    `${d.jobs} postings from ${d.companies} companies · ${d.remote} remote · ${d.intern_friendly} open to interns`;
+  $("#stats").textContent = `${d.total} indexed, ${d.active} active`;
 }).catch(() => $("#stats").textContent = "index unavailable");
 
 $("#tabSearch").onclick = () => swap(true);

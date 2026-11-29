@@ -38,6 +38,11 @@ def _get_embedder():
     return _embedder
 
 
+def load_embedder():
+    """Load the sentence-transformer embedding model once."""
+    return _get_embedder()
+
+
 _client = AsyncOpenAI(
     api_key=settings.openai_api_key,
     base_url=settings.openai_base_url,
@@ -140,17 +145,16 @@ def _encode_sync(texts: list[str]) -> list[list[float]]:
     return [v.tolist() for v in vecs]
 
 
-async def embed_one(text: str) -> list[float]:
+def embed_one(text: str) -> list[float]:
     """Embed a search query (with the BGE retrieval prefix)."""
-    vecs = await asyncio.to_thread(_encode_sync, [BGE_QUERY_PREFIX + text[:8000]])
-    return vecs[0]
+    return _encode_sync([BGE_QUERY_PREFIX + text[:8000]])[0]
 
 
-async def embed_batch(texts: list[str]) -> list[list[float]]:
+def embed_batch(texts: list[str]) -> list[list[float]]:
     """Embed a batch of documents (no query prefix)."""
     if not texts:
         return []
-    return await asyncio.to_thread(_encode_sync, [t[:8000] for t in texts])
+    return _encode_sync([t[:8000] for t in texts])
 
 
 async def structured_with_meta(

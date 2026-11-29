@@ -11,8 +11,10 @@ class Settings(BaseSettings):
     openai_base_url: str = "https://api.openai.com/v1"
     embedding_model: str = "BAAI/bge-small-en-v1.5"
     embedding_dim: int = 384
+    cross_encoder_model: str = "cross-encoder/ms-marco-MiniLM-L-6-v2"
     extract_model: str = "gpt-4o-mini"
     rerank_model: str = "gpt-4o-mini"
+    judge_model: str = "gemini-3-flash-preview"
     posting_ttl_days: int = 60
 
     allowed_origins: str = "http://localhost:8000"
@@ -24,6 +26,7 @@ class Settings(BaseSettings):
 
     ingest_concurrency: int = 16
     llm_rpm: int = 12
+    judge_rpm: int = 4
     extract_batch: int = 10
 
     @property

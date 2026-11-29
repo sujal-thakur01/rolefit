@@ -1,0 +1,4 @@
+fetched 20 raw postings
+new=0 changed=0 unchanged_skipped=20 extracted ok=0 rejected=0 failed=0
+embedded 0/0
+{'fetched': 20, 'new': 0, 'changed': 0, 'unchanged_skipped': 20, 'rejected': 0, 'failed': 0, 'written': 0, 'llm_calls': 0, 'batch_fallbacks': 0, 'model': None, 'failures': {}, 'total_jobs': 16, 'active': 16, 'expired': 0, 'seconds': 2.2}

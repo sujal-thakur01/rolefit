@@ -37,3 +37,11 @@ def recall_at_k(ranked_ids: list[int], grades: dict[int, int], k: int = K) -> fl
     if not relevant:
         return 0.0
     return len(relevant & set(ranked_ids[:k])) / len(relevant)
+
+
+def mrr_at_k(ranked_ids: list[int], grades: dict[int, int], k: int = K) -> float:
+    """Reciprocal rank of the first relevant (grade >= RELEVANT_AT) result in top k."""
+    for i, jid in enumerate(ranked_ids[:k], start=1):
+        if grades.get(jid, 0) >= RELEVANT_AT:
+            return 1.0 / i
+    return 0.0

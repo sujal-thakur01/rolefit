@@ -1,0 +1,6 @@
+fetched 2426 raw postings
+new=2406 changed=0 unchanged_skipped=20 extracted ok=2333 rejected=72 failed=1
+embedded 2333/2333
+{'fetched': 2426, 'new': 2406, 'changed': 0, 'unchanged_skipped': 20, 'rejected': 72, 'failed': 1, 'written': 2405, 'llm_calls': 281, 'batch_fallbacks': 4, 'model': 'gemini-3.5-flash-lite', 'failures': {'APITimeoutError': {'count': 1, 'example': '[49159281] Request timed out.'}}, 'total_jobs': 2349, 'active': 447, 'expired': 1902, 'seconds': 1678.7}
+failures by error type:
+  APITimeoutError (count=1): [49159281] Request timed out.

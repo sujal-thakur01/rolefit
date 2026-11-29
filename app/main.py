@@ -3,7 +3,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
 from slowapi import Limiter
 from slowapi.errors import RateLimitExceeded
@@ -13,18 +13,30 @@ from sqlalchemy.orm import Session
 
 from app import search as S
 from app.config import get_settings
-from app.db import engine, get_session, init_db
-from app.llm import embed_one
-from app.rerank import rerank
+from app.db import SessionLocal, engine, get_session, init_db
+from app.llm import embed_one, load_embedder
+from app.rerank import cross_rerank, load_cross_encoder, rerank
 from app.schemas import JobOut, SearchResponse
 
 settings = get_settings()
 limiter = Limiter(key_func=get_remote_address)
 
 
+def _warmup() -> None:
+    dummy_q = "software engineer python"
+    embed_one(dummy_q)
+    S.lexical(None, dummy_q, k=1)
+    cross_rerank(dummy_q, [{"id": 0, "embed_text": dummy_q}], top_n=1)
+
+
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     init_db()
+    with SessionLocal() as session:
+        S.build_bm25(session)
+    load_embedder()
+    load_cross_encoder()
+    _warmup()
     yield
     engine.dispose()
 
@@ -50,7 +62,10 @@ app.add_middleware(
 
 @app.exception_handler(RateLimitExceeded)
 async def ratelimit_handler(request: Request, exc: RateLimitExceeded):
-    raise HTTPException(status_code=429, detail="Too many requests. Slow down.")
+    return JSONResponse(
+        status_code=429,
+        content={"detail": "Too many requests. Slow down."},
+    )
 
 
 class SearchRequest(BaseModel):
@@ -97,36 +112,40 @@ def _to_out(rows: list[dict]) -> list[JobOut]:
     return out
 
 
-async def _retrieve(
-    session: Session, query: str, mode: str, top_k: int,
-    work_mode: str | None, intern_only: bool,
+def _retrieve_search(
+    session: Session,
+    query: str,
+    mode: str,
+    top_k: int,
+    work_mode: str | None,
+    intern_only: bool,
 ) -> list[dict]:
     pool = 50
     if mode == "lexical":
         rows = S.lexical(session, query, k=pool)
     elif mode == "dense":
-        rows = S.dense(session, await embed_one(query), k=pool)
+        rows = S.dense(session, embed_one(query), k=pool)
     else:
         rows = S.rrf(
-            S.dense(session, await embed_one(query), k=pool),
+            S.dense(session, embed_one(query), k=pool),
             S.lexical(session, query, k=pool),
             k=pool,
         )
     rows = S.apply_filters(rows, work_mode=work_mode, intern_only=intern_only)
     if mode == "rerank":
-        return await rerank(query, rows, top_n=top_k)
+        return cross_rerank(query, rows, top_n=top_k)
     return rows[:top_k]
 
 
 @app.post("/api/search", response_model=SearchResponse)
 @limiter.limit(settings.rate_limit_search)
-async def api_search(
+def api_search(
     request: Request, body: SearchRequest, session: Session = Depends(get_session)
 ):
     if len(body.q) > settings.max_query_chars:
         raise HTTPException(400, f"Query over {settings.max_query_chars} characters.")
     t0 = time.perf_counter()
-    rows = await _retrieve(
+    rows = _retrieve_search(
         session, body.q, body.mode, body.top_k, body.work_mode, body.intern_only
     )
     return SearchResponse(
@@ -153,9 +172,14 @@ async def api_match(
             400, f"Resume over {settings.max_resume_chars} characters."
         )
     t0 = time.perf_counter()
-    rows = await _retrieve(
-        session, body.resume, "rerank", body.top_k, body.work_mode, body.intern_only
+    pool = 50
+    rows = S.rrf(
+        S.dense(session, embed_one(body.resume), k=pool),
+        S.lexical(session, body.resume, k=pool),
+        k=pool,
     )
+    rows = S.apply_filters(rows, work_mode=body.work_mode, intern_only=body.intern_only)
+    rows = await rerank(body.resume, rows, top_n=body.top_k)
     return SearchResponse(
         query="[resume]",  # never echo the resume back in the response
         mode="rerank",
@@ -169,20 +193,25 @@ def api_stats(session: Session = Depends(get_session)):
     row = session.execute(
         text(
             """
-            SELECT count(*) AS jobs,
+            SELECT count(*) AS total,
+                   count(*) FILTER (
+                       WHERE expires_at IS NULL OR expires_at > now()
+                   ) AS active,
                    count(*) FILTER (WHERE intern_friendly) AS intern_friendly,
                    count(*) FILTER (WHERE work_mode = 'remote') AS remote,
                    count(DISTINCT company) AS companies,
                    max(posted_at) AS newest
             FROM jobs
+            WHERE is_job_posting
             """
         )
     ).one()._mapping
     return {
-        "jobs": row["jobs"],
-        "companies": row["companies"],
-        "intern_friendly": row["intern_friendly"],
-        "remote": row["remote"],
+        "total": int(row["total"] or 0),
+        "active": int(row["active"] or 0),
+        "companies": int(row["companies"] or 0),
+        "intern_friendly": int(row["intern_friendly"] or 0),
+        "remote": int(row["remote"] or 0),
         "newest": row["newest"].isoformat() if row["newest"] else None,
     }
 

@@ -20,7 +20,7 @@ from sqlalchemy import text
 from app import sources
 from app.config import get_settings
 from app.db import SessionLocal, init_db
-from app.llm import QuotaExhausted, embed_batch, gather_limited, structured_with_meta
+from app.llm import QuotaExhausted, embed_batch, structured_with_meta
 from app.schemas import BatchJobExtraction, IndexedJobExtraction, JobExtraction
 
 settings = get_settings()
@@ -298,13 +298,12 @@ async def embed_all(docs: list[str]) -> list[list[float] | None]:
     """Embed in batches of 96."""
     if not docs:
         return []
-    batches = [docs[i : i + 96] for i in range(0, len(docs), 96)]
-    results = await gather_limited([embed_batch(b) for b in batches], 4)
     out: list[list[float] | None] = []
-    for b, r in zip(batches, results, strict=True):
-        if isinstance(r, list):
-            out.extend(r)
-        else:
+    for i in range(0, len(docs), 96):
+        b = docs[i : i + 96]
+        try:
+            out.extend(embed_batch(b))
+        except Exception:  # noqa: BLE001 - keep batch failure non-fatal
             out.extend([None] * len(b))
     return out
 

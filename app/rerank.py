@@ -1,18 +1,53 @@
-"""LLM reranking over the fused candidate list.
+"""Reranking over the fused candidate list.
 
-Retrieval is recall oriented: get the right job somewhere in the top 50 cheaply.
-Reranking is precision oriented: spend one model call to order the top handful
-properly and say why each one fits. Doing this for all 900 jobs would be absurd,
-which is exactly why the architecture is two stage.
+Cross-encoder reranking scores the top 30 hybrid candidates locally for
+/api/search. The LLM reranker is retained for /api/match and eval comparisons.
 """
 
 import json
 
+import numpy as np
+
 from app.config import get_settings
-from app.llm import structured
+from app.llm import structured_with_meta
 from app.schemas import RerankResponse
 
 settings = get_settings()
+_cross_encoder = None
+
+
+def load_cross_encoder():
+    """Load the cross-encoder model once with sigmoid output."""
+    global _cross_encoder
+    if _cross_encoder is None:
+        import torch.nn as nn
+        from sentence_transformers import CrossEncoder
+
+        _cross_encoder = CrossEncoder(
+            settings.cross_encoder_model,
+            activation_fn=nn.Sigmoid(),
+        )
+    return _cross_encoder
+
+
+def cross_rerank(query: str, rows: list[dict], top_n: int = 10) -> list[dict]:
+    """Score up to top 30 candidates with the cross-encoder and return top_n."""
+    if not rows:
+        return []
+
+    pool = rows[:30]
+    pairs = [[query, r.get("embed_text") or ""] for r in pool]
+    model = load_cross_encoder()
+    scores = model.predict(pairs)
+
+    out = []
+    for r, score in zip(pool, np.atleast_1d(scores).tolist(), strict=True):
+        row = dict(r)
+        row["score"] = float(score)
+        out.append(row)
+
+    out.sort(key=lambda r: r["score"], reverse=True)
+    return out[:top_n]
 
 RERANK_SYSTEM = """You rank job postings against what a candidate is looking for.
 
@@ -42,15 +77,17 @@ def _candidate_block(rows: list[dict]) -> str:
     return json.dumps(items, ensure_ascii=False, indent=1)
 
 
-async def rerank(profile: str, rows: list[dict], top_n: int = 10) -> list[dict]:
-    """Score candidates and return them reordered, highest relevance first.
+async def rerank_with_meta(
+    profile: str, rows: list[dict], top_n: int = 10
+) -> tuple[list[dict], str | None]:
+    """Score candidates and return `(reordered_rows, api_model)`, highest relevance first.
 
     One call for the whole batch rather than one per candidate. The model sees
     the candidates side by side, which produces more consistent scoring than
     judging each in isolation, and costs 1 request instead of N.
     """
     if not rows:
-        return []
+        return [], None
 
     pool = rows[: max(top_n * 2, 20)]
     user = (
@@ -58,7 +95,7 @@ async def rerank(profile: str, rows: list[dict], top_n: int = 10) -> list[dict]:
         f"Postings to rank:\n{_candidate_block(pool)}"
     )
 
-    judged = await structured(
+    judged, api_model = await structured_with_meta(
         model=settings.rerank_model,
         system=RERANK_SYSTEM,
         user=user,
@@ -80,4 +117,10 @@ async def rerank(profile: str, rows: list[dict], top_n: int = 10) -> list[dict]:
     # Keep retrieval order as the tiebreak inside an equal relevance band.
     order = {r["id"]: i for i, r in enumerate(pool)}
     out.sort(key=lambda r: (-r["score"], order.get(r["id"], 999)))
-    return [r for r in out if r["score"] > 0][:top_n]
+    return [r for r in out if r["score"] > 0][:top_n], api_model
+
+
+async def rerank(profile: str, rows: list[dict], top_n: int = 10) -> list[dict]:
+    """Score candidates and return them reordered, highest relevance first."""
+    results, _ = await rerank_with_meta(profile, rows, top_n=top_n)
+    return results

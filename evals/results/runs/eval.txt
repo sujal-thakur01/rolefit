@@ -1,0 +1,43 @@
+ran arms for q01
+ran arms for q02
+ran arms for q03
+ran arms for q04
+ran arms for q05
+ran arms for q06
+ran arms for q07
+ran arms for q08
+ran arms for q09
+ran arms for q10
+ran arms for q11
+ran arms for q12
+ran arms for q13
+ran arms for q14
+ran arms for q15
+judging 27 postings for q01
+judging 20 postings for q02
+judging 26 postings for q03
+judging 21 postings for q04
+judging 24 postings for q05
+judging 26 postings for q06
+judging 25 postings for q07
+judging 21 postings for q08
+judging 27 postings for q09
+judging 16 postings for q10
+judging 24 postings for q11
+judging 25 postings for q12
+judging 23 postings for q13
+judging 22 postings for q14
+judging 23 postings for q15
+
+unjudged pooled pairs: 191
+
+arm              recall@10     nDCG@10      MRR@10
+tsrank               0.065       0.118         0.2
+bm25                 0.168       0.282        0.35
+dense                0.239       0.336       0.422
+hybrid               0.231       0.335       0.383
+ce_rerank             0.28        0.41       0.467
+llm_rerank           0.296       0.428       0.467
+
+wrote 30 rows to evals/results/sample_to_check.csv
+fill in your_grade by hand, then report the agreement rate

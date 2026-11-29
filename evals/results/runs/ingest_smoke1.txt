@@ -1,0 +1,4 @@
+fetched 20 raw postings
+new=20 changed=0 unchanged_skipped=0 extracted ok=16 rejected=4 failed=0
+embedded 16/16
+{'fetched': 20, 'new': 20, 'changed': 0, 'unchanged_skipped': 0, 'rejected': 4, 'failed': 0, 'written': 20, 'llm_calls': 2, 'batch_fallbacks': 0, 'model': 'gemini-3.5-flash-lite', 'failures': {}, 'total_jobs': 16, 'active': 16, 'expired': 0, 'seconds': 62.2}
