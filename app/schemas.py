@@ -4,6 +4,27 @@ from pydantic import BaseModel, Field
 
 WorkMode = Literal["remote", "hybrid", "onsite", "unknown"]
 Seniority = Literal["intern", "junior", "mid", "senior", "staff+", "unknown"]
+ResumeSeniority = Literal["intern", "junior", "mid", "senior", "staff", "unknown"]
+
+
+class ResumeProfile(BaseModel):
+    """Structured summary extracted from a resume in memory. Never persisted or logged."""
+
+    skills: list[str] = Field(
+        default_factory=list,
+        description="Technical skills from the resume, lowercase, max 30.",
+    )
+    seniority: ResumeSeniority = "unknown"
+    years_experience: int = Field(
+        default=0,
+        ge=0,
+        description="Approximate total years of relevant experience, 0 if unknown.",
+    )
+    target_roles: list[str] = Field(
+        default_factory=list,
+        description="Target job titles or roles, max 5.",
+    )
+    work_mode: WorkMode = "unknown"
 
 
 class JobExtraction(BaseModel):
@@ -80,4 +101,5 @@ class SearchResponse(BaseModel):
     query: str
     mode: str
     took_ms: int
+    personalized: bool = False
     results: list[JobOut]

@@ -8,6 +8,7 @@ from datetime import datetime, timedelta, timezone
 import inspect
 import io
 import json
+import logging
 import pathlib
 import sys
 import tempfile
@@ -45,8 +46,20 @@ from app.llm import (
     structured,
     structured_with_meta,
 )
+from app.personalize import (
+    W_CE,
+    W_RECENCY,
+    W_SENIORITY,
+    W_SKILL,
+    build_profile_query,
+    compute_recency_score,
+    compute_seniority_score,
+    compute_skill_score,
+    extract_resume_profile,
+    personalize_rerank,
+)
 from app.rerank import cross_rerank
-from app.schemas import BatchJobExtraction, IndexedJobExtraction, JobExtraction
+from app.schemas import BatchJobExtraction, IndexedJobExtraction, JobExtraction, ResumeProfile
 from app.search import BM25Index, RRF_K, apply_filters, rrf, tokenize, tsrank
 from app.sources import RawPosting, clean
 from evals.metrics import mrr_at_k, ndcg_at_k, recall_at_k
@@ -644,6 +657,181 @@ with tempfile.TemporaryDirectory() as tmpdir:
     except JudgeCacheMismatch:
         legacy_mismatch = True
     check("cache without judge_model also stops as mismatch", legacy_mismatch)
+
+print("\npersonalized matching & privacy")
+check("weights sum to 1.0", abs((W_CE + W_SKILL + W_SENIORITY + W_RECENCY) - 1.0) < 1e-12)
+check(
+    "weights match fixed constants",
+    W_CE == 0.55 and W_SKILL == 0.25 and W_SENIORITY == 0.10 and W_RECENCY == 0.10,
+)
+
+ref_now = datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc)
+prof = ResumeProfile(
+    skills=["python", "postgres", "docker", "go"],
+    seniority="mid",
+    years_experience=4,
+    target_roles=["Backend Engineer"],
+    work_mode="remote",
+)
+job_math = row(
+    10,
+    score=0.8,
+    stack=["python", "postgres", "rust", "k8s"],
+    seniority="mid",
+    posted_at=ref_now - timedelta(days=30),
+)
+ranked_math, is_pers_math = personalize_rerank(prof, [job_math], top_n=5, now=ref_now)
+expected_math = 0.55 * 0.8 + 0.25 * 0.5 + 0.10 * 1.0 + 0.10 * 0.5
+check(
+    "weighting math matches 0.55*ce + 0.25*skill + 0.10*seniority + 0.10*recency",
+    is_pers_math and abs(ranked_math[0]["score"] - expected_math) < 1e-9,
+)
+check(
+    "why_it_fits and whats_missing computed from stack in code",
+    ranked_math[0]["why_it_fits"] == "Matches: python, postgres"
+    and ranked_math[0]["whats_missing"] == "rust, k8s",
+)
+
+empty_skill_score, empty_matched, empty_missing = compute_skill_score(set(prof.skills), [])
+check("empty stack scores skill 0.5", empty_skill_score == 0.5 and empty_matched == [] and empty_missing == [])
+job_empty_stack = row(11, score=0.8, stack=[], seniority="mid", posted_at=ref_now)
+ranked_empty, _ = personalize_rerank(prof, [job_empty_stack], top_n=5, now=ref_now)
+expected_empty = 0.55 * 0.8 + 0.25 * 0.5 + 0.10 * 1.0 + 0.10 * 1.0
+check("empty stack job uses 0.5 skill weight in final score", abs(ranked_empty[0]["score"] - expected_empty) < 1e-9)
+
+check("seniority exact match is 1.0", compute_seniority_score("mid", "mid") == 1.0)
+check("seniority staff matches staff+", compute_seniority_score("staff", "staff+") == 1.0)
+check("seniority one level apart is 0.5", compute_seniority_score("mid", "senior") == 0.5)
+check("seniority unknown on either side is 0.5", compute_seniority_score("unknown", "senior") == 0.5 and compute_seniority_score("mid", "unknown") == 0.5)
+check("seniority two+ levels apart is 0.0", compute_seniority_score("intern", "mid") == 0.0 and compute_seniority_score("junior", "staff") == 0.0)
+job_mismatch = row(12, score=0.8, stack=["python", "postgres", "docker", "go"], seniority="intern", posted_at=ref_now)
+ranked_mismatch, _ = personalize_rerank(prof, [job_mismatch], top_n=5, now=ref_now)
+expected_mismatch = 0.55 * 0.8 + 0.25 * 1.0 + 0.10 * 0.0 + 0.10 * 1.0
+check("seniority mismatch contributes 0.0 to final score", abs(ranked_mismatch[0]["score"] - expected_mismatch) < 1e-9)
+check("recency half-life at 30 days is 0.5", abs(compute_recency_score(ref_now - timedelta(days=30), now=ref_now) - 0.5) < 1e-9)
+
+# Cold start: < 3 skills and None profile both rank by cross-encoder only and return personalized=False
+ce_a = row(21, score=0.9, stack=["rust"], seniority="staff", posted_at=ref_now - timedelta(days=90))
+ce_b = row(22, score=0.7, stack=["python", "sql"], seniority="mid", posted_at=ref_now)
+few_skills = ResumeProfile(skills=["python", "sql"], seniority="mid", target_roles=["Engineer"], work_mode="remote")
+cold_few, pers_few = personalize_rerank(few_skills, [ce_b, ce_a], top_n=5, now=ref_now)
+cold_none, pers_none = personalize_rerank(None, [ce_b, ce_a], top_n=5, now=ref_now)
+check(
+    "cold start with <3 skills ranks by CE only and returns personalized=False",
+    not pers_few and [r["id"] for r in cold_few] == [21, 22] and cold_few[0]["score"] == 0.9,
+)
+check(
+    "cold start with None profile ranks by CE only and returns personalized=False",
+    not pers_none and [r["id"] for r in cold_none] == [21, 22] and cold_none[0]["score"] == 0.9,
+)
+
+async def _test_extract_and_privacy():
+    # Extraction failure returns None cleanly
+    async def _boom(**_kwargs):
+        raise RuntimeError("LLM unavailable")
+
+    failed = await extract_resume_profile("some resume text" * 5, structured_fn=_boom)
+    check("extraction failure returns None", failed is None)
+
+    # Privacy test: sentinel in resume never appears in logs, stdout, stderr, retrieval query, or response
+    import contextlib
+    import app.main as main_mod
+
+    sentinel = "CONFIDENTIAL_RESUME_SENTINEL_998877"
+    resume_text = f"{sentinel} Senior Python and Postgres engineer with 6 years experience building APIs."
+
+    class _ListHandler(logging.Handler):
+        def __init__(self):
+            super().__init__(level=logging.DEBUG)
+            self.messages: list[str] = []
+
+        def emit(self, record):
+            self.messages.append(self.format(record))
+
+    handler = _ListHandler()
+    root_logger = logging.getLogger()
+    prev_level = root_logger.level
+    root_logger.setLevel(logging.DEBUG)
+    root_logger.addHandler(handler)
+
+    orig_extract = main_mod.extract_resume_profile
+    orig_embed = main_mod.embed_one
+    orig_dense = main_mod.S.dense
+    orig_lexical = main_mod.S.lexical
+    orig_cross = main_mod.cross_rerank
+    retrieval_queries: list[str] = []
+
+    async def _fake_extract(_resume: str):
+        return ResumeProfile(
+            skills=["python", "postgres", "docker"],
+            seniority="senior",
+            years_experience=6,
+            target_roles=["Backend Engineer"],
+            work_mode="remote",
+        )
+
+    def _fake_embed(q: str):
+        retrieval_queries.append(q)
+        return [0.0] * 384
+
+    def _fake_dense(_session, _vec, k=50):
+        return [row(31, stack=["python", "postgres"], seniority="senior", posted_at=ref_now)]
+
+    def _fake_lexical(_session, q: str, k=50):
+        retrieval_queries.append(q)
+        return [row(31, stack=["python", "postgres"], seniority="senior", posted_at=ref_now)]
+
+    def _fake_cross(q: str, rows_in: list[dict], top_n: int = 30):
+        retrieval_queries.append(q)
+        out = []
+        for r in rows_in[:top_n]:
+            c = dict(r)
+            c["score"] = 0.85
+            out.append(c)
+        return out
+
+    stdout_buf = io.StringIO()
+    stderr_buf = io.StringIO()
+    try:
+        main_mod.extract_resume_profile = _fake_extract
+        main_mod.embed_one = _fake_embed
+        main_mod.S.dense = _fake_dense
+        main_mod.S.lexical = _fake_lexical
+        main_mod.cross_rerank = _fake_cross
+
+        dummy_req = SimpleNamespace(client=SimpleNamespace(host="127.0.0.1"))
+        # Bypass slowapi decorator wrapper by calling the wrapped function or hitting endpoint directly
+        fn = getattr(main_mod.api_match, "__wrapped__", main_mod.api_match)
+        body = main_mod.MatchRequest(resume=resume_text, top_k=5)
+        with contextlib.redirect_stdout(stdout_buf), contextlib.redirect_stderr(stderr_buf):
+            resp = await fn(dummy_req, body, session=None)
+    finally:
+        main_mod.extract_resume_profile = orig_extract
+        main_mod.embed_one = orig_embed
+        main_mod.S.dense = orig_dense
+        main_mod.S.lexical = orig_lexical
+        main_mod.cross_rerank = orig_cross
+        root_logger.removeHandler(handler)
+        root_logger.setLevel(prev_level)
+
+    all_logs = "\n".join(handler.messages)
+    resp_json = resp.model_dump_json()
+    check(
+        "resume text never appears in logs, stdout, stderr, retrieval, or response",
+        sentinel not in all_logs
+        and sentinel not in stdout_buf.getvalue()
+        and sentinel not in stderr_buf.getvalue()
+        and all(sentinel not in q for q in retrieval_queries)
+        and sentinel not in resp_json
+        and resp.personalized is True,
+    )
+    check(
+        "retrieval query built from profile roles and skills",
+        len(retrieval_queries) == 3
+        and all("Backend Engineer" in q and "python" in q for q in retrieval_queries),
+    )
+
+asyncio.run(_test_extract_and_privacy())
 
 print("\n" + ("ALL TESTS PASSED" if ok else "FAILURES PRESENT"))
 sys.exit(0 if ok else 1)

@@ -15,7 +15,12 @@ from app import search as S
 from app.config import get_settings
 from app.db import SessionLocal, engine, get_session, init_db
 from app.llm import embed_one, load_embedder
-from app.rerank import cross_rerank, load_cross_encoder, rerank
+from app.personalize import (
+    build_profile_query,
+    extract_resume_profile,
+    personalize_rerank,
+)
+from app.rerank import cross_rerank, load_cross_encoder
 from app.schemas import JobOut, SearchResponse
 
 settings = get_settings()
@@ -172,19 +177,23 @@ async def api_match(
             400, f"Resume over {settings.max_resume_chars} characters."
         )
     t0 = time.perf_counter()
+    profile = await extract_resume_profile(body.resume)
+    query = build_profile_query(profile)
     pool = 50
     rows = S.rrf(
-        S.dense(session, embed_one(body.resume), k=pool),
-        S.lexical(session, body.resume, k=pool),
+        S.dense(session, embed_one(query), k=pool),
+        S.lexical(session, query, k=pool),
         k=pool,
     )
     rows = S.apply_filters(rows, work_mode=body.work_mode, intern_only=body.intern_only)
-    rows = await rerank(body.resume, rows, top_n=body.top_k)
+    ce_rows = cross_rerank(query, rows, top_n=30)
+    ranked, personalized = personalize_rerank(profile, ce_rows, top_n=body.top_k)
     return SearchResponse(
         query="[resume]",  # never echo the resume back in the response
         mode="rerank",
         took_ms=int((time.perf_counter() - t0) * 1000),
-        results=_to_out(rows),
+        personalized=personalized,
+        results=_to_out(ranked),
     )
 
 
